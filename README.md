@@ -1,25 +1,45 @@
 # mini-shell
 
-An interactive Unix shell written in C11 and POSIX (`fork`, `execvp`, `pipe`, `dup2`, `sigaction`, `waitpid`), built without third-party libraries.
+An interactive Unix shell written in C11 and POSIX (`fork`, `execvp`, `pipe`, `dup2`, `sigaction`, `waitpid`), built from scratch with zero third-party libraries.
 
-## Build & Run
+## Quick Start
 
 ```sh
 make          # build ./mini-shell
 ./mini-shell  # start interactive REPL
-make test     # run unit tests (lexer, parser) + scripted scenarios (S1-S12)
-make asan     # rebuild with AddressSanitizer + UBSan and run all tests
-make fuzz     # run 60-second random-input fuzz test on lexer + parser
+make test     # run unit tests + 16 scripted scenarios (compared against bash)
+make asan     # rebuild with AddressSanitizer + UBSan (+ LeakSanitizer on Linux)
+make fuzz     # run 60-second random-input fuzzer on lexer + parser
 make clean    # remove build artifacts
+```
+
+### Example Session
+
+```text
+mini-shell> printf 'b\na\nc\n' | sort | head -2 > out.txt
+mini-shell> cat out.txt
+a
+b
+mini-shell> export NAME=Qualcomm
+mini-shell> echo "Hello $NAME"
+Hello Qualcomm
+mini-shell> false
+mini-shell> echo $?
+1
+mini-shell> sleep 30
+^Z
+[1]+ Stopped  sleep 30
+mini-shell> bg %1
+[1]+ sleep 30 &
 ```
 
 ## Features
 
-- **Command execution:** Runs external programs via `fork`/`execvp` with `PATH` lookup and reports exit codes (`127` for not found, `126` for not executable, `128 + signal` for signal-terminated children).
+- **Command execution:** Runs external programs via `fork`/`execvp` with `PATH` lookup and reports exit codes (`127` not found, `126` not executable, `128 + signal` for signal-terminated children).
 - **Pipelines:** Arbitrary-length pipelines (`a | b | c`) with strict file descriptor cleanup.
-- **Redirections:** `<` (stdin), `>` (stdout truncate, mode `0644`), `>>` (stdout append), and `2>` (stderr, when `2>` starts an unquoted token).
-- **Builtins & expansion:** `cd [dir]`, `pwd`, `exit [n]`, `export NAME=value`, `jobs`, `fg [%n]`, `bg [%n]`, plus `$VAR` and `$?` expansion (honoring single/double quotes and `\$` escapes).
-- **Background jobs, job control & signals:** `&` runs pipelines in the background, `SIGCHLD` + `waitpid` reaps finished children without zombies, interactive mode ignores `SIGINT`/`SIGQUIT`/`SIGTSTP` at the prompt while restoring defaults in children, and `Ctrl+Z` (`SIGTSTP`) stops foreground jobs so they can be resumed with `bg %n` or `fg %n`.
+- **Redirections:** `<` (stdin), `>` (stdout truncate, mode `0644`), `>>` (stdout append), and `2>` (stderr, recognized when `2>` starts an unquoted token).
+- **Builtins & expansion:** `cd [dir]`, `pwd`, `exit [n]`, `export NAME=value`, `jobs`, `fg [%n]`, `bg [%n]`, plus quote-aware `$VAR` and `$?` expansion (`'$VAR'` stays literal, `"$VAR"` expands, `\$VAR` escapes).
+- **Background jobs, job control & signals:** `&` runs pipelines in the background, `SIGCHLD` + `waitpid` reaps finished children with zero zombies, interactive mode ignores `SIGINT`/`SIGQUIT`/`SIGTSTP` at the prompt while restoring `SIG_DFL` in children, and `Ctrl+Z` (`SIGTSTP`) stops foreground jobs for `bg %n` / `fg %n`.
 
 ## Explicit Non-Goals
 
@@ -30,39 +50,62 @@ make clean    # remove build artifacts
 - Here-documents (`<<`) and aliases
 - `2>>` stderr append redirection
 
-## Design
+## How It Works (Design)
 
-### Process Groups for `a | b | c`
+### 1. Pipeline Process Groups & File Descriptors (`a | b | c`)
 
 ```text
-mini-shell (pgid = shell_pid, holds TTY in interactive mode)
-  │
-  └── fork() x 3 ──► process group pgid = pid(a)
-                       ├── child 0: a  (stdout -> pipe0[1])
-                       ├── child 1: b  (stdin  <- pipe0[0], stdout -> pipe1[1])
-                       └── child 2: c  (stdin  <- pipe1[0])
+mini-shell (parent, pgid = shell_pid, holds TTY at prompt)
+  │  creates 2 pipes (FDs 3..6), blocks SIGCHLD, forks 3 children,
+  │  then closes FDs 3..6 immediately so readers see EOF on exit.
+  ▼
+process group pgid = pid(a)  [receives TTY via tcsetpgrp in interactive mode]
+  ├── child 0: a   fd 0 <- TTY       | fd 1 -> pipe0[1]  | FDs 3..6 closed
+  ├── child 1: b   fd 0 <- pipe0[0]  | fd 1 -> pipe1[1]  | FDs 3..6 closed
+  └── child 2: c   fd 0 <- pipe1[0]  | fd 1 -> TTY       | FDs 3..6 closed
 ```
 
-### File Descriptor Table Per Process
+- **Explicit redirects override pipes:** `apply_redirections()` runs *after* `dup2()` for pipes.
+- **Avoid `setpgid` race:** `setpgid()` is called in **both** parent and child.
+- **Safe child failure:** Failed `execvp()` calls `_exit(127/126)` instead of `exit()` so parent `stdio` buffers are not flushed twice.
 
-- **Parent:** Creates `n - 1` pipes before forking, closes all `2 * (n - 1)` pipe FDs immediately after the fork loop, and waits for all `n` children (returning `c`'s exit status).
-- **Child `i`:** Duplicates `pipes[i-1][0]` to `stdin` (if `i > 0`) and `pipes[i][1]` to `stdout` (if `i + 1 < n`), closes **every** pipe FD, then applies explicit `<`/`>`/`>>`/`2>` redirections (which override pipe ends).
+### 2. Signal & Zombie-Free Reaping Strategy
 
-### Signal & Reaping Strategy
+- **At the prompt (interactive mode):** `mini-shell` ignores `SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`. In scripted mode (`!isatty(0)`), terminal control (`tcsetpgrp`) is skipped.
+- **In children:** `SIG_DFL` is restored for all signals before `execvp()`, so `Ctrl+C`, `Ctrl+Z`, and `SIGPIPE` (`yes | head -3`) behave normally.
+- **`SIGCHLD` reaping:** The handler only saves `errno`, sets a `volatile sig_atomic_t` flag, and restores `errno`. `reap_children()` drains `waitpid(-1, &st, WNOHANG | WUNTRACED | WCONTINUED)` before each prompt and after foreground waits.
+- **No reap-before-register race:** `SIGCHLD` is blocked with `sigprocmask(SIG_BLOCK, ...)` around `fork()` and `jobs_add()`.
 
-- **Interactive shell:** Ignores `SIGINT`, `SIGQUIT`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU` at the prompt and transfers foreground terminal control (`tcsetpgrp`) to foreground pipelines. Scripted mode (`!isatty(0)`) skips terminal control.
-- **Children:** Restore `SIG_DFL` for all signals before `execvp`.
-- **Zombies (`SIGCHLD`):** The `SIGCHLD` handler only saves `errno`, sets a `volatile sig_atomic_t` flag, and restores `errno`. `reap_children()` drains `waitpid(-1, &st, WNOHANG | WUNTRACED | WCONTINUED)` before each prompt and after foreground waits. `SIGCHLD` is blocked with `sigprocmask` around `fork()` and `jobs_add()` so fast-exiting children cannot be reaped before registration.
+## Project Layout
+
+```text
+src/
+  main.c        # REPL (getline), interactive TTY setup, prompt notifications
+  lexer.c/.h    # dynamic tokenizer, quotes/escapes, $VAR & $? expansion
+  parser.c/.h   # Pipeline/Command structs, syntax validation, cleanup
+  builtins.c/.h # cd, pwd, exit, export, jobs, fg, bg
+  exec.c/.h     # pipes, fork, setpgid, dup2, redirections, wait
+  jobs.c/.h     # job table, SIGCHLD handler, reap_children, fg/bg control
+tests/
+  test_lexer.c / test_parser.c   # C unit tests
+  run_tests.py                   # S1-S12 scripted scenarios vs bash + zombie/FD checks
+  test_pty_sigint.py             # automated PTY Ctrl+C test
+  test_pty_job_control.py        # automated PTY Ctrl+Z -> bg %1 -> fg %1 test
+  fuzz_parser.c                  # 60-second random-input front-end fuzzer
+docs/
+  results.md                     # verified Ubuntu 24.04 & macOS test outputs
+```
 
 ## Testing
 
-- **Unit tests:** `tests/test_lexer.c` and `tests/test_parser.c` cover quotes, escapes, operators without spaces, `2>` rules, long lines, and all syntax errors.
-- **Scripted scenarios (`tests/run_tests.py`):** Compares stdout and exit codes against `bash` for S1–S10, verifies zero zombie children after 50 background jobs (S11: scans `/proc/*/stat` on Linux, `ps` on macOS), and verifies zero leaked file descriptors across 200 sequential pipelines (S12: checks `/proc/self/fd` on Linux, `/dev/fd` on macOS).
-- **Sanitizers & Fuzzing:** `make asan` builds with `-fsanitize=address,undefined`; `make fuzz` runs `tests/fuzz_parser.c` for 60 seconds against random byte sequences.
+- **Unit & scripted tests:** `make test` runs `test_lexer`, `test_parser`, and `tests/run_tests.py` (S1–S12, verifying `0` zombies via `/proc/*/stat` on Linux / `ps` on macOS, and `0` leaked FDs across 200 pipelines via `/proc/self/fd` / `/dev/fd`).
+- **PTY interactive tests:** `python3 tests/test_pty_sigint.py ./mini-shell` and `python3 tests/test_pty_job_control.py ./mini-shell`.
+- **Sanitizers & fuzzing:** `make asan` runs under AddressSanitizer + UBSan (+ LeakSanitizer on Linux); `make fuzz` runs `tests/fuzz_parser.c` for 60s (`6.57M+` iterations, `0` crashes). Full outputs are recorded in [docs/results.md](docs/results.md).
 
 ## Known Limitations
 
 - Builtins inside a pipeline run in the child process and do not modify the parent shell's state.
+- `$VAR` expansion does not perform `IFS` word-splitting or braced `${VAR}` syntax.
 - Multiple redirections of the same type on one command (e.g. `echo hi > a > b`) keep only the last file without creating/truncating earlier files.
 - `cmd > f 2> f` opens `f` twice independently rather than duplicating fd 1 to fd 2.
 - Redirected builtins fail if standard descriptors (`0`/`1`/`2`) were closed by the caller prior to launch.
