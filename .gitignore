@@ -1,0 +1,15 @@
+# Build outputs
+mini-shell
+test_lexer
+test_parser
+fuzz_parser
+*.o
+*.dSYM/
+
+# Python / macOS
+__pycache__/
+*.pyc
+.DS_Store
+
+# Personal study notes
+walkthrough.md
