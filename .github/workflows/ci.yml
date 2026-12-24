@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Environment info
+        run: |
+          uname -a
+          cc --version
+
+      - name: Build and run unit + scripted tests
+        run: make clean && make test
+
+      - name: Build and run with ASan + LSan + UBSan
+        run: make asan
